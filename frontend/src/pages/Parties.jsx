@@ -149,10 +149,16 @@ function ItemsTable({ lines, code, showMeters }) {
         <tbody>
           {lines.map((l, i) => (
             <tr key={i} className="border-t border-slate-100">
-              <td className="px-1.5 py-1.5 sm:px-2">{l.name}{l.design_name && <div className="text-xs text-slate-500">{l.design_name}</div>}</td>
+              <td className="px-1.5 py-1.5 sm:px-2">
+                {l.name}
+                {l.design_name && <div className="text-xs text-slate-500">{l.design_name}</div>}
+                {l.suits != null && (i === 0 || lines[i - 1].suit_group !== l.suit_group) && (
+                  <div className="text-xs text-slate-500">{qty(l.suits)} suit × {cur(l.suit_rate, code)}</div>
+                )}
+              </td>
               <td className="px-2 py-1.5 text-right">{qty(l.quantity)}</td>
               {showMeters && <td className="px-2 py-1.5 text-right">{toMeters(l.quantity).toFixed(2)}</td>}
-              <td className="px-1.5 py-1.5 text-right sm:px-2 sm:whitespace-nowrap">{cur(l.rate, code)}/{l.rate_unit === 'meter' ? 'm' : 'yd'}</td>
+              <td className="px-1.5 py-1.5 text-right sm:px-2 sm:whitespace-nowrap">{l.suits != null ? '-' : `${cur(l.rate, code)}/${l.rate_unit === 'meter' ? 'm' : 'yd'}`}</td>
               <td className="px-1.5 py-1.5 text-right font-medium sm:px-2">{cur(l.line_total, code)}</td>
             </tr>
           ))}

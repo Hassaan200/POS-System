@@ -3,6 +3,7 @@ import { api, newKey } from '../lib/api.js';
 import { money, today } from '../lib/format.js';
 import { Button, ErrorBox, Field, Modal, PageHeader, inputClass } from '../components/ui.jsx';
 import LinesEditor, { emptyLine, linesTotal } from '../components/LinesEditor.jsx';
+import SuitPanel, { suitGroupsTotal, suitPayload } from '../components/SuitPanel.jsx';
 
 function SaleForm({ products, customers, onClose, onSaved }) {
   const key = useRef(newKey());
@@ -12,13 +13,14 @@ function SaleForm({ products, customers, onClose, onSaved }) {
   const [newMobile, setNewMobile] = useState('');
   const createdId = useRef(null);
   const [lines, setLines] = useState([{ ...emptyLine }]);
+  const [groups, setGroups] = useState([]);
   const [discount, setDiscount] = useState('0');
   const [received, setReceived] = useState('');
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const subtotal = linesTotal(lines);
+  const subtotal = linesTotal(lines) + suitGroupsTotal(groups);
   const total = subtotal - Number(discount || 0);
   const receivedNow = received === '' ? total : Number(received);
   const remaining = total - receivedNow;
@@ -35,10 +37,15 @@ function SaleForm({ products, customers, onClose, onSaved }) {
           ? existing.id
           : (await api.post('/customers', { name: newName.trim(), mobile: mobile || null, opening_balance: 0 })).id;
       }
+      const suit = suitPayload(groups);
+      const plain = lines
+        .filter((l) => l.product_id && !(l.fromSet && !Number(l.quantity)))
+        .map((l) => ({ product_id: Number(l.product_id), quantity: Number(l.quantity), rate: Number(l.rate), rate_unit: l.unit || 'yard' }));
       await api.post('/sales', {
         sale_date: date,
         customer_id: customerId === 'new' ? createdId.current : customerId ? Number(customerId) : null,
-        lines: lines.filter((l) => !(l.fromSet && !Number(l.quantity))).map((l) => ({ product_id: Number(l.product_id), quantity: Number(l.quantity), rate: Number(l.rate), rate_unit: l.unit || 'yard' })),
+        lines: [...plain, ...suit.lines],
+        suit_groups: suit.suit_groups,
         discount: Number(discount || 0),
         received_amount: Math.round(receivedNow * 100) / 100,
         notes: notes || null,
@@ -82,9 +89,11 @@ function SaleForm({ products, customers, onClose, onSaved }) {
       </div>
     )}
 
+    <SuitPanel products={products} groups={groups} onChange={setGroups} />
+
     {/* min-w-0 aur overflow-x-auto se LinesEditor kabhi side se crop nahi hoga */}
     <div className="min-w-0 overflow-x-auto">
-      <LinesEditor products={products} lines={lines} onChange={setLines} mode="sale" />
+      <LinesEditor products={products} lines={lines} onChange={setLines} mode="sale" optional={groups.length > 0} />
     </div>
 
     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">

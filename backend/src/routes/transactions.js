@@ -31,7 +31,19 @@ const listQuery = z.object({
   search: z.string().max(60).optional(),
 });
 
-const lineSchema = z.object({ product_id: idSchema, quantity: qtySchema, rate: rateSchema, rate_unit: unitSchema });
+const saleLineSchema = z.object({
+  product_id: idSchema,
+  quantity: qtySchema,
+  rate: rateSchema.optional(),
+  rate_unit: unitSchema,
+  suit_group: z.coerce.number().int().min(1).max(99).nullable().optional(),
+});
+
+const suitGroupSchema = z.object({
+  group: z.coerce.number().int().min(1).max(99),
+  suits: qtySchema,
+  suit_rate: moneySchema.refine((v) => v > 0, 'Suit rate must be greater than 0'),
+});
 
 const purchaseLineSchema = z
   .object({
@@ -65,7 +77,8 @@ const purchaseCostSchema = z.object({
 const saleSchema = z.object({
   sale_date: dateSchema,
   customer_id: idSchema.nullable().optional(),
-  lines: z.array(lineSchema).min(1, 'Add at least one fabric line').max(50),
+  lines: z.array(saleLineSchema).min(1, 'Add at least one fabric line').max(60),
+  suit_groups: z.array(suitGroupSchema).max(20).default([]),
   discount: moneySchema.default(0),
   received_amount: moneySchema.default(0),
   notes: optionalText(),

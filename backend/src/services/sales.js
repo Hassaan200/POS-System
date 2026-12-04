@@ -33,15 +33,75 @@ export async function listSales({ from, to, customer_id, search, limit = 200 }) 
   const [rows] = await pool.query(
     `SELECT s.id, s.ref, s.sale_date, s.customer_id, c.name AS customer_name, s.subtotal, s.discount, s.total_amount,
        s.status, s.notes,
-       (SELECT COALESCE(SUM(amount), 0) FROM customer_payments WHERE sale_id = s.id AND status = 'active') AS received_amount,
-       (SELECT GROUP_CONCAT(CONCAT(p.name, ' (', sl.quantity, ' yd)') SEPARATOR ', ')
-          FROM sale_lines sl JOIN products p ON p.id = sl.product_id WHERE sl.sale_id = s.id) AS items
+       (SELECT COALESCE(SUM(amount), 0) FROM customer_payments WHERE sale_id = s.id AND status = 'active') AS received_amount
      FROM sales s LEFT JOIN customers c ON c.id = s.customer_id
      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
      ORDER BY s.sale_date DESC, s.id DESC LIMIT ?`,
     [...params, Number(limit)]
   );
-  return rows.map((r) => ({ ...r, remaining_amount: r2(r.total_amount - r.received_amount) }));
+  const bySale = new Map();
+  if (rows.length) {
+    const [lineRows] = await pool.query(
+      `SELECT sl.sale_id, sl.quantity, sl.suit_group, sl.suits, p.name, p.set_name
+       FROM sale_lines sl JOIN products p ON p.id = sl.product_id WHERE sl.sale_id IN (?) ORDER BY sl.id`,
+      [rows.map((r) => r.id)]
+    );
+    for (const row of lineRows) {
+      if (!bySale.has(row.sale_id)) bySale.set(row.sale_id, []);
+      bySale.get(row.sale_id).push(row);
+    }
+  }
+  return rows.map((r) => ({
+    ...r,
+    items: describeItems(bySale.get(r.id) ?? []),
+    remaining_amount: r2(r.total_amount - r.received_amount),
+  }));
+}
+
+function priceLines(inputLines, suitGroups) {
+  const groups = new Map(suitGroups.map((g) => [g.group, g]));
+  if (groups.size !== suitGroups.length) throw badRequest('Duplicate suit group');
+  const lines = inputLines.map((l) => ({ ...l }));
+
+  for (const line of lines) {
+    if (line.suit_group == null) {
+      if (line.rate === undefined) throw badRequest('Enter a rate for every fabric line');
+      line.line_total = lineAmount(line.quantity, line.rate, line.rate_unit);
+    } else if (!groups.has(line.suit_group)) {
+      throw badRequest('A suit line has no matching suit group');
+    }
+  }
+
+  for (const group of groups.values()) {
+    const members = lines.filter((l) => l.suit_group === group.group);
+    if (!members.length) throw badRequest('A suit group has no fabric lines');
+    const total = r2(group.suits * group.suit_rate);
+    const yards = members.reduce((sum, l) => sum + l.quantity, 0);
+    let allocated = 0;
+    members.forEach((line, index) => {
+      line.line_total = index === members.length - 1 ? r2(total - allocated) : r2((line.quantity / yards) * total);
+      allocated = r2(allocated + line.line_total);
+      line.rate = Math.round((line.line_total / line.quantity) * 10000) / 10000;
+      line.rate_unit = 'yard';
+      line.suits = group.suits;
+      line.suit_rate = group.suit_rate;
+    });
+  }
+  return lines;
+}
+
+function describeItems(lines) {
+  const parts = [];
+  const seen = new Set();
+  for (const l of lines) {
+    if (l.suit_group == null) {
+      parts.push(`${l.name} (${Number(l.quantity)} yd)`);
+    } else if (!seen.has(l.suit_group)) {
+      seen.add(l.suit_group);
+      parts.push(`${l.set_name || l.name} (${Number(l.suits)} suit)`);
+    }
+  }
+  return parts.join(', ');
 }
 
 function allocateDiscount(lines, subtotal, discount) {
@@ -66,11 +126,8 @@ export async function createSale(input, userId) {
       const { allow_oversell: allowOversell } = await getSettings(conn);
 
       // === CHUNK 2: Purani calculation hata kar dynamic unit tracker (lineAmount) use kiya ===
-      const lines = input.lines.map((l) => ({ 
-        ...l, 
-        line_total: lineAmount(l.quantity, l.rate, l.rate_unit) 
-      }));
-      
+      const lines = priceLines(input.lines, input.suit_groups ?? []);
+
       const subtotal = r2(lines.reduce((sum, l) => sum + l.line_total, 0));
       if (input.discount > subtotal) throw badRequest('Discount cannot be more than the sale subtotal');
       const total = r2(subtotal - input.discount);
@@ -106,9 +163,10 @@ export async function createSale(input, userId) {
       for (const line of lines) {
         // === CHUNK 3: INSERT INTO sale_lines mein rate_unit ka naya column support add kiya ===
         await conn.query(
-          `INSERT INTO sale_lines (sale_id, product_id, quantity, rate, rate_unit, line_total, discount_share, cogs)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [saleId, line.product_id, line.quantity, line.rate, line.rate_unit, line.line_total, line.discount_share, line.cogs]
+          `INSERT INTO sale_lines (sale_id, product_id, quantity, rate, rate_unit, suit_group, suits, suit_rate, line_total, discount_share, cogs)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [saleId, line.product_id, line.quantity, line.rate, line.rate_unit, line.suit_group ?? null, line.suits ?? null,
+            line.suit_rate ?? null, line.line_total, line.discount_share, line.cogs]
         );
         await conn.query(
           `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date)

@@ -1,0 +1,4 @@
+ALTER TABLE sale_lines
+  ADD COLUMN suit_group SMALLINT UNSIGNED NULL AFTER rate_unit,
+  ADD COLUMN suits DECIMAL(10,2) NULL AFTER suit_group,
+  ADD COLUMN suit_rate DECIMAL(14,2) NULL AFTER suits;

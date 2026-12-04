@@ -833,3 +833,100 @@ describe('purchase photos', () => {
     assert.equal(statement.rows.find((r) => r.kind === 'purchase').lines[0].images.length, 3);
   });
 });
+
+describe('suit sales', () => {
+  async function stockedSet(code, yards) {
+    const category = (await api.get('/catalog')).data[0];
+    const parts = (await api.post('/products/set', { set_name: code, code, category_id: category.id })).data;
+    const supplier = (await api.post('/suppliers', { name: `Supplier ${code}`, currency: 'PKR' })).data;
+    const byPart = Object.fromEntries(parts.map((p) => [p.part, p]));
+    const res = await api.post('/purchases', {
+      purchase_date: today(), supplier_id: supplier.id,
+      lines: ['front', 'back', 'dupatta'].map((part) => ({ product_id: byPart[part].id, quantity: yards, rate: 10, rate_unit: 'yard' })),
+    });
+    assert.equal(res.status, 201);
+    return byPart;
+  }
+
+  it('sells 10 three-piece suits: stock drops per part and the total is suits x suit rate', async () => {
+    const part = await stockedSet('SU3', 100);
+    const res = await api.post('/sales', {
+      sale_date: today(),
+      suit_groups: [{ group: 1, suits: 10, suit_rate: 3000 }],
+      lines: [
+        { product_id: part.front.id, quantity: 10, suit_group: 1 },
+        { product_id: part.back.id, quantity: 10, suit_group: 1 },
+        { product_id: part.dupatta.id, quantity: 30, suit_group: 1 },
+      ],
+      received_amount: 30000,
+    });
+    assert.equal(res.status, 201);
+    near(res.data.subtotal, 30000, 'subtotal');
+    near(res.data.lines.reduce((s, l) => s + Number(l.line_total), 0), 30000, 'allocated lines add up exactly');
+    assert.deepEqual(res.data.lines.map((l) => Number(l.suits)), [10, 10, 10]);
+    near((await api.get(`/products/${part.front.id}`)).data.stock_qty, 90, 'front stock');
+    near((await api.get(`/products/${part.dupatta.id}`)).data.stock_qty, 70, 'dupatta stock');
+
+    const list = (await api.get('/sales')).data.find((s) => s.id === res.data.id);
+    assert.equal(list.items, 'SU3 (10 suit)');
+  });
+
+  it('handles a 2-piece suit, a mixed sale and an uneven split without losing a paisa', async () => {
+    const part = await stockedSet('SU2', 100);
+    const res = await api.post('/sales', {
+      sale_date: today(),
+      suit_groups: [{ group: 1, suits: 3, suit_rate: 1000.01 }],
+      lines: [
+        { product_id: part.front.id, quantity: 6, suit_group: 1 },
+        { product_id: part.dupatta.id, quantity: 7.5, suit_group: 1 },
+        { product_id: part.back.id, quantity: 2, rate: 50 },
+      ],
+      received_amount: 0,
+      customer_id: (await api.post('/customers', { name: 'Mixed Sale Customer', opening_balance: 0 })).data.id,
+    });
+    assert.equal(res.status, 201);
+    near(res.data.subtotal, 3000.03 + 100, 'suit total plus plain line');
+    const suitLines = res.data.lines.filter((l) => l.suit_group === 1);
+    near(suitLines.reduce((s, l) => s + Number(l.line_total), 0), 3000.03, 'suit lines sum');
+    assert.equal(res.data.lines.find((l) => l.suit_group == null).suits, null);
+  });
+
+  it('rejects suit lines without a group, groups without lines, and oversold stock', async () => {
+    const part = await stockedSet('SU4', 10);
+    const customer = (await api.post('/customers', { name: 'Reject Customer', opening_balance: 0 })).data;
+    const bad = (body) => api.post('/sales', { sale_date: today(), received_amount: 0, customer_id: customer.id, ...body });
+    const group = [{ group: 1, suits: 1, suit_rate: 100 }];
+
+    const noGroup = await bad({ lines: [{ product_id: part.front.id, quantity: 1, suit_group: 2 }], suit_groups: group });
+    assert.equal(noGroup.status, 400);
+    assert.match(noGroup.data.error, /no matching suit group/);
+
+    const emptyGroup = await bad({ lines: [{ product_id: part.front.id, quantity: 1, rate: 5 }], suit_groups: group });
+    assert.equal(emptyGroup.status, 400);
+    assert.match(emptyGroup.data.error, /no fabric lines/);
+
+    const noRate = await bad({ lines: [{ product_id: part.front.id, quantity: 1 }] });
+    assert.equal(noRate.status, 400);
+    assert.match(noRate.data.error, /Enter a rate/);
+
+    const over = await bad({ lines: [{ product_id: part.front.id, quantity: 50, suit_group: 1 }], suit_groups: [{ group: 1, suits: 50, suit_rate: 100 }] });
+    assert.equal(over.status, 409);
+    near((await api.get(`/products/${part.front.id}`)).data.stock_qty, 10, 'stock untouched after rejects');
+  });
+
+  it('shows suit details in the customer statement and returns stock when cancelled', async () => {
+    const part = await stockedSet('SU5', 40);
+    const customer = (await api.post('/customers', { name: 'Suit Customer', opening_balance: 0 })).data;
+    const sale = (await api.post('/sales', {
+      sale_date: today(), customer_id: customer.id, received_amount: 500,
+      suit_groups: [{ group: 1, suits: 4, suit_rate: 250 }],
+      lines: [{ product_id: part.front.id, quantity: 4, suit_group: 1 }, { product_id: part.dupatta.id, quantity: 12, suit_group: 1 }],
+    })).data;
+    const statement = (await api.get(`/customers/${customer.id}/statement`)).data;
+    const row = statement.rows.find((r) => r.kind === 'sale');
+    assert.equal(Number(row.lines[0].suits), 4);
+    assert.match(row.description, /\[4 suit @ 250\]/);
+    assert.equal((await api.post(`/sales/${sale.id}/cancel`)).status, 200);
+    near((await api.get(`/products/${part.front.id}`)).data.stock_qty, 40, 'front stock restored');
+  });
+});

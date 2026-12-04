@@ -6,7 +6,7 @@ export const emptyLine = { product_id: '', quantity: '', rate: '', unit: 'yard' 
 export const lineTotal = (line) => lineAmount(line.quantity, line.rate, line.unit || 'yard');
 export const linesTotal = (lines) => lines.reduce((sum, line) => sum + lineTotal(line), 0);
 
-export default function LinesEditor({ products, lines, onChange, mode }) {
+export default function LinesEditor({ products, lines, onChange, mode, optional = false }) {
   const update = (index, patch) => onChange(lines.map((line, i) => (i === index ? { ...line, ...patch } : line)));
 
   const pick = (index, id) => {
@@ -40,7 +40,7 @@ export default function LinesEditor({ products, lines, onChange, mode }) {
           <div key={index} className="rounded-lg border border-slate-200 p-3">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-7">
               <div className="sm:col-span-3">
-                <select required className={inputClass} value={line.product_id} onChange={(e) => pick(index, e.target.value)}>
+                <select required={!optional} className={inputClass} value={line.product_id} onChange={(e) => pick(index, e.target.value)}>
                   <option value="">Select fabric</option>
                   {products.map((p) => <option key={p.id} value={p.id}>{p.code} - {p.name}</option>)}
                 </select>
@@ -49,7 +49,7 @@ export default function LinesEditor({ products, lines, onChange, mode }) {
                 )}
               </div>
               <input
-                required={!line.fromSet} type="number" min="0.01" step="any" inputMode="decimal" placeholder="Yards"
+                required={!line.fromSet && !optional} type="number" min="0.01" step="any" inputMode="decimal" placeholder="Yards"
                 className={inputClass} value={line.quantity} onChange={(e) => update(index, { quantity: e.target.value })}
               />
               <select aria-label="Rate per" className={inputClass} value={line.unit || 'yard'} onChange={(e) => update(index, { unit: e.target.value })}>
@@ -57,7 +57,7 @@ export default function LinesEditor({ products, lines, onChange, mode }) {
                 <option value="meter">Rate/m</option>
               </select>
               <input
-                required={!line.fromSet || Number(line.quantity) > 0} type="number" min="0" step="0.01" inputMode="decimal" placeholder="Rate"
+                required={(!line.fromSet && !optional) || Number(line.quantity) > 0} type="number" min="0" step="0.01" inputMode="decimal" placeholder="Rate"
                 className={inputClass} value={line.rate} onChange={(e) => update(index, { rate: e.target.value })}
               />
               <div className="flex items-center justify-between gap-2 text-sm">
