@@ -930,3 +930,128 @@ describe('suit sales', () => {
     near((await api.get(`/products/${part.front.id}`)).data.stock_qty, 40, 'front stock restored');
   });
 });
+
+describe('editing a sale', () => {
+  async function setup(code) {
+    const category = (await api.get('/catalog')).data[0];
+    const parts = (await api.post('/products/set', { set_name: code, code, category_id: category.id })).data;
+    const byPart = Object.fromEntries(parts.map((p) => [p.part, p]));
+    const supplier = (await api.post('/suppliers', { name: `Edit Supplier ${code}`, currency: 'PKR' })).data;
+    await api.post('/purchases', {
+      purchase_date: today(), supplier_id: supplier.id,
+      lines: parts.map((p) => ({ product_id: p.id, quantity: 100, rate: 100, rate_unit: 'yard' })),
+    });
+    const customer = (await api.post('/customers', { name: `Edit Customer ${code}`, opening_balance: 0 })).data;
+    return { byPart, customer };
+  }
+  const stock = async (product) => Number((await api.get(`/products/${product.id}`)).data.stock_qty);
+  const balance = async (customer) => Number((await api.get('/customers')).data.find((c) => c.id === customer.id).balance);
+
+  it('changes lines, total and payment in place, keeping the same reference and a consistent stock ledger', async () => {
+    const { byPart, customer } = await setup('ED1');
+    const sale = (await api.post('/sales', {
+      sale_date: today(), customer_id: customer.id, received_amount: 3000,
+      lines: [{ product_id: byPart.front.id, quantity: 10, rate: 300, rate_unit: 'yard' }],
+    })).data;
+    assert.equal(await stock(byPart.front), 90);
+
+    const edited = await api.put(`/sales/${sale.id}`, {
+      sale_date: today(), customer_id: customer.id, received_amount: 0, discount: 0,
+      lines: [{ product_id: byPart.front.id, quantity: 20, rate: 250, rate_unit: 'yard' }, { product_id: byPart.dupatta.id, quantity: 5, rate: 100, rate_unit: 'yard' }],
+    });
+    assert.equal(edited.status, 200);
+    assert.equal(edited.data.ref, sale.ref);
+    near(edited.data.total_amount, 5500, 'new total');
+    near(edited.data.received_amount, 0, 'payment removed');
+    near(edited.data.remaining_amount, 5500, 'udhar');
+    assert.equal(await stock(byPart.front), 80);
+    assert.equal(await stock(byPart.dupatta), 95);
+    near(await balance(customer), 5500, 'customer balance');
+
+    const integrity = (await api.get('/settings/integrity')).data;
+    assert.equal(integrity.ok, true, JSON.stringify(integrity.problems));
+  });
+
+  it('keeps the payment untouched when the received amount is unchanged and moves it to a new customer', async () => {
+    const { byPart, customer } = await setup('ED2');
+    const other = (await api.post('/customers', { name: 'Other Edit Customer', opening_balance: 0 })).data;
+    const sale = (await api.post('/sales', {
+      sale_date: today(), customer_id: customer.id, received_amount: 1000,
+      lines: [{ product_id: byPart.front.id, quantity: 10, rate: 300, rate_unit: 'yard' }],
+    })).data;
+    const before = (await api.get(`/payments/customer?customer_id=${customer.id}`)).data;
+    assert.equal(before.length, 1);
+
+    const res = await api.put(`/sales/${sale.id}`, {
+      sale_date: today(), customer_id: other.id, received_amount: 1000,
+      lines: [{ product_id: byPart.front.id, quantity: 10, rate: 300, rate_unit: 'yard' }],
+    });
+    assert.equal(res.status, 200);
+    const moved = (await api.get(`/payments/customer?customer_id=${other.id}`)).data;
+    assert.equal(moved.length, 1);
+    assert.equal(moved[0].id, before[0].id);
+    assert.equal(moved[0].status, 'active');
+    near(await balance(customer), 0, 'old customer cleared');
+    near(await balance(other), 2000, 'new customer owes the rest');
+  });
+
+  it('rewrites a suit-by-suit sale with its own rate for every suit', async () => {
+    const { byPart, customer } = await setup('ED3');
+    const body = (groups) => ({
+      sale_date: today(), customer_id: customer.id, received_amount: 0,
+      suit_groups: groups.map((g, i) => ({ group: i + 1, suits: 1, suit_rate: g.rate })),
+      lines: groups.flatMap((g, i) => [
+        { product_id: byPart.front.id, quantity: g.front, suit_group: i + 1 },
+        { product_id: byPart.dupatta.id, quantity: g.dupatta, suit_group: i + 1 },
+      ]),
+    });
+    const sale = (await api.post('/sales', body([{ rate: 3000, front: 2, dupatta: 2.5 }, { rate: 3500, front: 3, dupatta: 4 }]))).data;
+    near(sale.total_amount, 6500, 'two suits, two rates');
+    assert.equal((await api.get('/sales')).data.find((s) => s.id === sale.id).items, `ED3 (2 suit)`);
+
+    const edited = await api.put(`/sales/${sale.id}`, body([{ rate: 3000, front: 2, dupatta: 2.5 }, { rate: 3500, front: 3, dupatta: 4 }, { rate: 2800, front: 2, dupatta: 2 }]));
+    assert.equal(edited.status, 200);
+    near(edited.data.total_amount, 9300, 'three suits');
+    assert.equal(await stock(byPart.front), 93);
+    assert.equal(await stock(byPart.dupatta), 91.5);
+  });
+
+  it('leaves the original sale untouched when the edit fails, and refuses cancelled sales', async () => {
+    const { byPart, customer } = await setup('ED4');
+    const sale = (await api.post('/sales', {
+      sale_date: today(), customer_id: customer.id, received_amount: 0,
+      lines: [{ product_id: byPart.front.id, quantity: 10, rate: 300, rate_unit: 'yard' }],
+    })).data;
+    const fail = await api.put(`/sales/${sale.id}`, {
+      sale_date: today(), customer_id: customer.id, received_amount: 0,
+      lines: [{ product_id: byPart.front.id, quantity: 500, rate: 300, rate_unit: 'yard' }],
+    });
+    assert.equal(fail.status, 409);
+    assert.equal(await stock(byPart.front), 90);
+    near((await api.get(`/sales/${sale.id}`)).data.total_amount, 3000, 'total unchanged');
+
+    await api.post(`/sales/${sale.id}/cancel`);
+    const cancelled = await api.put(`/sales/${sale.id}`, {
+      sale_date: today(), customer_id: customer.id, received_amount: 0,
+      lines: [{ product_id: byPart.front.id, quantity: 5, rate: 300, rate_unit: 'yard' }],
+    });
+    assert.equal(cancelled.status, 409);
+  });
+
+  it('does not let a walk-in sale payment be voided, because nobody would owe the money', async () => {
+    const { byPart, customer } = await setup('ED5');
+    const sale = (await api.post('/sales', {
+      sale_date: today(), received_amount: 3000,
+      lines: [{ product_id: byPart.front.id, quantity: 10, rate: 300, rate_unit: 'yard' }],
+    })).data;
+    const payment = (await api.get('/payments/customer')).data.find((p) => p.sale_id === sale.id);
+    assert.equal((await api.post(`/payments/customer/${payment.id}/void`)).status, 409);
+
+    const edited = await api.put(`/sales/${sale.id}`, {
+      sale_date: today(), customer_id: customer.id, received_amount: 0,
+      lines: [{ product_id: byPart.front.id, quantity: 10, rate: 300, rate_unit: 'yard' }],
+    });
+    assert.equal(edited.status, 200);
+    near(await balance(customer), 3000, 'now owed by the named customer');
+  });
+});

@@ -4,7 +4,6 @@ import { badRequest, conflict, notFound } from '../utils/errors.js';
 import {
   audit, findByKey, getSettings, insufficient, isDuplicateKeyError, lockParty, lockProducts, nextRef,
 } from './common.js';
-// === CHUNK 1: Naya units utility import add kiya ===
 import { lineAmount } from '../utils/units.js';
 
 export async function getSale(db, id) {
@@ -16,7 +15,7 @@ export async function getSale(db, id) {
   );
   if (!sale) throw notFound('Sale not found');
   const [lines] = await db.query(
-    `SELECT sl.*, p.name AS product_name, p.code AS product_code
+    `SELECT sl.*, p.name AS product_name, p.code AS product_code, p.set_name, p.part
      FROM sale_lines sl JOIN products p ON p.id = sl.product_id WHERE sl.sale_id = ? ORDER BY sl.id`,
     [id]
   );
@@ -93,14 +92,17 @@ function priceLines(inputLines, suitGroups) {
 function describeItems(lines) {
   const parts = [];
   const seen = new Set();
+  const suitCounts = new Map();
   for (const l of lines) {
     if (l.suit_group == null) {
       parts.push(`${l.name} (${Number(l.quantity)} yd)`);
     } else if (!seen.has(l.suit_group)) {
       seen.add(l.suit_group);
-      parts.push(`${l.set_name || l.name} (${Number(l.suits)} suit)`);
+      const key = l.set_name || l.name;
+      suitCounts.set(key, (suitCounts.get(key) ?? 0) + Number(l.suits));
     }
   }
+  for (const [name, count] of suitCounts) parts.push(`${name} (${count} suit)`);
   return parts.join(', ');
 }
 
@@ -115,6 +117,75 @@ function allocateDiscount(lines, subtotal, discount) {
   });
 }
 
+async function prepareSale(conn, input) {
+  const products = await lockProducts(conn, input.lines.map((l) => l.product_id));
+  const { allow_oversell: allowOversell } = await getSettings(conn);
+
+  const lines = priceLines(input.lines, input.suit_groups ?? []);
+  const subtotal = r2(lines.reduce((sum, l) => sum + l.line_total, 0));
+  if (input.discount > subtotal) throw badRequest('Discount cannot be more than the sale subtotal');
+  const total = r2(subtotal - input.discount);
+  if (input.received_amount > total) throw badRequest('Amount received cannot be more than the total sale amount');
+  if (!input.customer_id && input.received_amount < total) {
+    throw badRequest('Walk-in sales must be fully paid. Select a customer to record a credit sale');
+  }
+
+  const state = new Map([...products.entries()].map(([pid, p]) => [pid, {
+    stockQty: p.stock_qty, stockValue: p.stock_value, lastCost: p.purchase_cost, product: p,
+  }]));
+  const shares = allocateDiscount(lines, subtotal, input.discount);
+
+  lines.forEach((line, index) => {
+    const s = state.get(line.product_id);
+    if (!s.product.is_active) throw badRequest(`${s.product.name} is inactive`);
+    if (!allowOversell && line.quantity > s.stockQty) throw insufficient(s.product, s.stockQty);
+    line.cogs = computeCogs(s, line.quantity);
+    line.discount_share = shares[index];
+    s.stockQty = r2(s.stockQty - line.quantity);
+    s.stockValue = r2(s.stockValue - line.cogs);
+  });
+
+  return { lines, subtotal, total, state };
+}
+
+async function writeSaleLines(conn, saleId, saleDate, { lines, state }) {
+  for (const line of lines) {
+    await conn.query(
+      `INSERT INTO sale_lines (sale_id, product_id, quantity, rate, rate_unit, suit_group, suits, suit_rate, line_total, discount_share, cogs)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [saleId, line.product_id, line.quantity, line.rate, line.rate_unit, line.suit_group ?? null, line.suits ?? null,
+        line.suit_rate ?? null, line.line_total, line.discount_share, line.cogs]
+    );
+    await conn.query(
+      `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date)
+       VALUES (?, 'sale', ?, ?, 'sale', ?, ?)`,
+      [line.product_id, -line.quantity, -line.cogs, saleId, saleDate]
+    );
+  }
+  for (const [pid, s] of state.entries()) {
+    const sold = lines.filter((l) => l.product_id === pid).reduce((sum, l) => sum + l.quantity, 0);
+    await conn.query(
+      'UPDATE products SET stock_qty = ?, stock_value = ?, sold_qty = sold_qty + ? WHERE id = ?',
+      [s.stockQty, s.stockValue, sold, pid]
+    );
+  }
+}
+
+async function returnSaleStock(conn, saleId, oldLines) {
+  for (const line of oldLines) {
+    await conn.query(
+      `UPDATE products SET stock_qty = stock_qty + ?, stock_value = stock_value + ?,
+         sold_qty = sold_qty - ? WHERE id = ?`,
+      [line.quantity, line.cogs, line.quantity, line.product_id]
+    );
+    await conn.query(
+      `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date)
+       VALUES (?, 'sale_cancel', ?, ?, 'sale', ?, CURDATE())`,
+      [line.product_id, line.quantity, line.cogs, saleId]
+    );
+  }
+}
+
 export async function createSale(input, userId) {
   const existing = await findByKey(pool, 'sales', input.idempotency_key);
   if (existing) return { sale: await getSale(pool, existing), duplicate: true };
@@ -122,65 +193,17 @@ export async function createSale(input, userId) {
   try {
     const id = await withTransaction(async (conn) => {
       if (input.customer_id) await lockParty(conn, 'customers', input.customer_id, 'Customer');
-      const products = await lockProducts(conn, input.lines.map((l) => l.product_id));
-      const { allow_oversell: allowOversell } = await getSettings(conn);
-
-      // === CHUNK 2: Purani calculation hata kar dynamic unit tracker (lineAmount) use kiya ===
-      const lines = priceLines(input.lines, input.suit_groups ?? []);
-
-      const subtotal = r2(lines.reduce((sum, l) => sum + l.line_total, 0));
-      if (input.discount > subtotal) throw badRequest('Discount cannot be more than the sale subtotal');
-      const total = r2(subtotal - input.discount);
-      if (input.received_amount > total) throw badRequest('Amount received cannot be more than the total sale amount');
-      if (!input.customer_id && input.received_amount < total) {
-        throw badRequest('Walk-in sales must be fully paid. Select a customer to record a credit sale');
-      }
-
-      const state = new Map([...products.entries()].map(([pid, p]) => [pid, {
-        stockQty: p.stock_qty, stockValue: p.stock_value, lastCost: p.purchase_cost, product: p,
-      }]));
-      const shares = allocateDiscount(lines, subtotal, input.discount);
-
-      lines.forEach((line, index) => {
-        const s = state.get(line.product_id);
-        if (!s.product.is_active) throw badRequest(`${s.product.name} is inactive`);
-        if (!allowOversell && line.quantity > s.stockQty) throw insufficient(s.product, s.stockQty);
-        line.cogs = computeCogs(s, line.quantity);
-        line.discount_share = shares[index];
-        s.stockQty = r2(s.stockQty - line.quantity);
-        s.stockValue = r2(s.stockValue - line.cogs);
-      });
+      const prepared = await prepareSale(conn, input);
 
       const ref = await nextRef(conn, 'sale', 'SL');
       const [result] = await conn.query(
         `INSERT INTO sales (ref, sale_date, customer_id, subtotal, discount, total_amount, notes, idempotency_key)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [ref, input.sale_date, input.customer_id ?? null, subtotal, input.discount, total, input.notes ?? null,
+        [ref, input.sale_date, input.customer_id ?? null, prepared.subtotal, input.discount, prepared.total, input.notes ?? null,
           input.idempotency_key ?? null]
       );
       const saleId = result.insertId;
-
-      for (const line of lines) {
-        // === CHUNK 3: INSERT INTO sale_lines mein rate_unit ka naya column support add kiya ===
-        await conn.query(
-          `INSERT INTO sale_lines (sale_id, product_id, quantity, rate, rate_unit, suit_group, suits, suit_rate, line_total, discount_share, cogs)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [saleId, line.product_id, line.quantity, line.rate, line.rate_unit, line.suit_group ?? null, line.suits ?? null,
-            line.suit_rate ?? null, line.line_total, line.discount_share, line.cogs]
-        );
-        await conn.query(
-          `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date)
-           VALUES (?, 'sale', ?, ?, 'sale', ?, ?)`,
-          [line.product_id, -line.quantity, -line.cogs, saleId, input.sale_date]
-        );
-      }
-      for (const [pid, s] of state.entries()) {
-        const sold = lines.filter((l) => l.product_id === pid).reduce((sum, l) => sum + l.quantity, 0);
-        await conn.query(
-          'UPDATE products SET stock_qty = ?, stock_value = ?, sold_qty = sold_qty + ? WHERE id = ?',
-          [s.stockQty, s.stockValue, sold, pid]
-        );
-      }
+      await writeSaleLines(conn, saleId, input.sale_date, prepared);
 
       if (input.received_amount > 0) {
         await conn.query(
@@ -189,7 +212,7 @@ export async function createSale(input, userId) {
           [input.customer_id ?? null, saleId, input.sale_date, input.received_amount]
         );
       }
-      await audit(conn, userId, 'create', 'sale', saleId, `${ref} total ${total} received ${input.received_amount}`);
+      await audit(conn, userId, 'create', 'sale', saleId, `${ref} total ${prepared.total} received ${input.received_amount}`);
       return saleId;
     });
     return { sale: await getSale(pool, id), duplicate: false };
@@ -200,6 +223,47 @@ export async function createSale(input, userId) {
     }
     throw err;
   }
+}
+
+export async function updateSale(id, input, userId) {
+  await withTransaction(async (conn) => {
+    const [[sale]] = await conn.query('SELECT * FROM sales WHERE id = ? FOR UPDATE', [id]);
+    if (!sale) throw notFound('Sale not found');
+    if (sale.status === 'cancelled') throw conflict('A cancelled sale cannot be edited');
+
+    const partyIds = [...new Set([sale.customer_id, input.customer_id].filter(Boolean))].sort((a, b) => a - b);
+    for (const partyId of partyIds) await lockParty(conn, 'customers', partyId, 'Customer');
+
+    const [oldLines] = await conn.query('SELECT * FROM sale_lines WHERE sale_id = ?', [id]);
+    await lockProducts(conn, [...oldLines.map((l) => l.product_id), ...input.lines.map((l) => l.product_id)]);
+    await returnSaleStock(conn, id, oldLines);
+    await conn.query('DELETE FROM sale_lines WHERE sale_id = ?', [id]);
+
+    const prepared = await prepareSale(conn, input);
+
+    await conn.query(
+      `UPDATE sales SET sale_date = ?, customer_id = ?, subtotal = ?, discount = ?, total_amount = ?, notes = ? WHERE id = ?`,
+      [input.sale_date, input.customer_id ?? null, prepared.subtotal, input.discount, prepared.total, input.notes ?? null, id]
+    );
+    await writeSaleLines(conn, id, input.sale_date, prepared);
+
+    await conn.query('UPDATE customer_payments SET customer_id = ? WHERE sale_id = ?', [input.customer_id ?? null, id]);
+    const [[{ received }]] = await conn.query(
+      "SELECT COALESCE(SUM(amount), 0) AS received FROM customer_payments WHERE sale_id = ? AND status = 'active'", [id]
+    );
+    if (r2(received) !== r2(input.received_amount)) {
+      await conn.query("UPDATE customer_payments SET status = 'void' WHERE sale_id = ? AND status = 'active'", [id]);
+      if (input.received_amount > 0) {
+        await conn.query(
+          `INSERT INTO customer_payments (customer_id, sale_id, payment_date, amount, notes)
+           VALUES (?, ?, ?, ?, 'Received at sale (edited)')`,
+          [input.customer_id ?? null, id, input.sale_date, input.received_amount]
+        );
+      }
+    }
+    await audit(conn, userId, 'update', 'sale', id, `${sale.ref} edited, total ${prepared.total} received ${input.received_amount}`);
+  });
+  return getSale(pool, id);
 }
 
 export async function cancelSale(id, userId) {

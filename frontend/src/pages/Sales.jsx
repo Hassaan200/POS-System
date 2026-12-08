@@ -3,27 +3,46 @@ import { api, newKey } from '../lib/api.js';
 import { money, today } from '../lib/format.js';
 import { Button, ErrorBox, Field, Modal, PageHeader, inputClass } from '../components/ui.jsx';
 import LinesEditor, { emptyLine, linesTotal } from '../components/LinesEditor.jsx';
-import SuitPanel, { suitGroupsTotal, suitPayload } from '../components/SuitPanel.jsx';
+import SuitPanel, { suitPayload, suitsFromSale, suitsTotal } from '../components/SuitPanel.jsx';
 
-function SaleForm({ products, customers, onClose, onSaved }) {
+const plainLinesFromSale = (sale) => {
+  const plain = sale.lines
+    .filter((l) => l.suit_group == null)
+    .map((l) => ({ product_id: String(l.product_id), quantity: String(Number(l.quantity)), rate: String(Number(l.rate)), unit: l.rate_unit || 'yard' }));
+  return plain.length ? plain : [{ ...emptyLine }];
+};
+
+function initialPayment(sale) {
+  if (!sale) return { mode: 'full', amount: '' };
+  const received = Number(sale.received_amount);
+  if (received === 0) return { mode: 'credit', amount: '' };
+  if (received >= Number(sale.total_amount)) return { mode: 'full', amount: '' };
+  return { mode: 'partial', amount: String(received) };
+}
+
+function SaleForm({ sale, products, customers, onClose, onSaved }) {
   const key = useRef(newKey());
-  const [date, setDate] = useState(today());
-  const [customerId, setCustomerId] = useState('');
+  const editing = Boolean(sale);
+  const [date, setDate] = useState(sale ? String(sale.sale_date).slice(0, 10) : today());
+  const [customerId, setCustomerId] = useState(sale?.customer_id ? String(sale.customer_id) : '');
   const [newName, setNewName] = useState('');
   const [newMobile, setNewMobile] = useState('');
   const createdId = useRef(null);
-  const [lines, setLines] = useState([{ ...emptyLine }]);
-  const [groups, setGroups] = useState([]);
-  const [discount, setDiscount] = useState('0');
-  const [received, setReceived] = useState('');
-  const [notes, setNotes] = useState('');
+  const [lines, setLines] = useState(sale ? plainLinesFromSale(sale) : [{ ...emptyLine }]);
+  const [suits, setSuits] = useState(sale ? suitsFromSale(sale.lines) : []);
+  const [discount, setDiscount] = useState(sale ? String(Number(sale.discount)) : '0');
+  const [payment, setPayment] = useState(initialPayment(sale));
+  const [notes, setNotes] = useState(sale?.notes ?? '');
+  const returned = {};
+  if (sale) for (const l of sale.lines) returned[l.product_id] = (returned[l.product_id] ?? 0) + Number(l.quantity);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const subtotal = linesTotal(lines) + suitGroupsTotal(groups);
+  const subtotal = linesTotal(lines.filter((l) => l.product_id)) + suitsTotal(suits);
   const total = subtotal - Number(discount || 0);
-  const receivedNow = received === '' ? total : Number(received);
+  const receivedNow = payment.mode === 'full' ? total : payment.mode === 'credit' ? 0 : Number(payment.amount || 0);
   const remaining = total - receivedNow;
+  const needsCustomer = payment.mode !== 'full' && !customerId;
 
   async function submit(e) {
     e.preventDefault();
@@ -37,11 +56,12 @@ function SaleForm({ products, customers, onClose, onSaved }) {
           ? existing.id
           : (await api.post('/customers', { name: newName.trim(), mobile: mobile || null, opening_balance: 0 })).id;
       }
-      const suit = suitPayload(groups);
+      if (needsCustomer) throw new Error('Select a customer for an udhar or part-payment sale');
+      const suit = suitPayload(suits, products);
       const plain = lines
         .filter((l) => l.product_id && !(l.fromSet && !Number(l.quantity)))
         .map((l) => ({ product_id: Number(l.product_id), quantity: Number(l.quantity), rate: Number(l.rate), rate_unit: l.unit || 'yard' }));
-      await api.post('/sales', {
+      const body = {
         sale_date: date,
         customer_id: customerId === 'new' ? createdId.current : customerId ? Number(customerId) : null,
         lines: [...plain, ...suit.lines],
@@ -49,7 +69,9 @@ function SaleForm({ products, customers, onClose, onSaved }) {
         discount: Number(discount || 0),
         received_amount: Math.round(receivedNow * 100) / 100,
         notes: notes || null,
-      }, key.current);
+      };
+      if (editing) await api.put(`/sales/${sale.id}`, body);
+      else await api.post('/sales', body, key.current);
       onSaved();
     } catch (err) {
       setError(err.message);
@@ -58,7 +80,7 @@ function SaleForm({ products, customers, onClose, onSaved }) {
   }
 
   return (
-    <Modal title="New Sale" onClose={onClose} wide>
+    <Modal title={editing ? `Edit Sale ${sale.ref}` : 'New Sale'} onClose={onClose} wide>
   {/* max-h-[82vh] aur overflow-y-auto se form PC screen par kabhi crop nahi hoga */}
   <form onSubmit={submit} className="max-h-[82vh] space-y-4 overflow-y-auto pr-1">
     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -89,23 +111,35 @@ function SaleForm({ products, customers, onClose, onSaved }) {
       </div>
     )}
 
-    <SuitPanel products={products} groups={groups} onChange={setGroups} />
+    <SuitPanel products={products} suits={suits} onChange={setSuits} returned={returned} />
 
     {/* min-w-0 aur overflow-x-auto se LinesEditor kabhi side se crop nahi hoga */}
     <div className="min-w-0 overflow-x-auto">
-      <LinesEditor products={products} lines={lines} onChange={setLines} mode="sale" optional={groups.length > 0} />
+      <LinesEditor products={products} lines={lines} onChange={setLines} mode="sale" optional={suits.length > 0} />
     </div>
 
     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
       <Field label="Discount (optional)">
         <input type="number" min="0" step="0.01" inputMode="decimal" className={inputClass} value={discount} onChange={(e) => setDiscount(e.target.value)} />
       </Field>
-      <Field label="Amount received now" hint="Leave empty if the full amount is received">
-        <input
-          type="number" min="0" step="0.01" inputMode="decimal" className={inputClass}
-          placeholder={String(Math.round(total * 100) / 100)}
-          value={received} onChange={(e) => setReceived(e.target.value)}
-        />
+      <Field label="Payment" hint={needsCustomer ? 'Select a customer above to record udhar or a part payment' : ''}>
+        <div className="grid grid-cols-3 gap-2">
+          {[['full', 'Poora mila'], ['partial', 'Kuch mila'], ['credit', 'Udhar']].map(([mode, label]) => (
+            <button
+              key={mode} type="button"
+              className={`rounded-lg border px-2 py-2.5 text-sm ${payment.mode === mode ? 'border-black bg-black text-white' : 'border-slate-300 bg-white'}`}
+              onClick={() => setPayment((p) => ({ ...p, mode }))}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {payment.mode === 'partial' && (
+          <input
+            required type="number" min="0.01" step="0.01" inputMode="decimal" className={`${inputClass} mt-2`}
+            placeholder="Amount received now" value={payment.amount} onChange={(e) => setPayment((p) => ({ ...p, amount: e.target.value }))}
+          />
+        )}
       </Field>
     </div>
 
@@ -132,7 +166,7 @@ function SaleForm({ products, customers, onClose, onSaved }) {
 
     <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
       <Button variant="secondary" onClick={onClose}>Cancel</Button>
-      <Button type="submit" disabled={busy}>{busy ? 'Saving...' : 'Save sale'}</Button>
+      <Button type="submit" disabled={busy}>{busy ? 'Saving...' : editing ? 'Save changes' : 'Save sale'}</Button>
     </div>
   </form>
 </Modal>
@@ -150,6 +184,7 @@ export default function Sales() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showForm, setShowForm] = useState(false);
+  const [editSale, setEditSale] = useState(null);
 
   const load = useCallback(async () => {
     const params = new URLSearchParams();
@@ -174,6 +209,14 @@ export default function Sales() {
   }, [from, to, search]);
 
   useEffect(() => { load(); }, [load]);
+
+  async function openEdit(row) {
+    try {
+      setEditSale(await api.get(`/sales/${row.id}`));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
 
   async function cancel(sale) {
     if (!window.confirm(`Cancel ${sale.ref}? Stock will be returned and its payment removed.`)) return;
@@ -219,7 +262,12 @@ export default function Sales() {
                 <td className="hidden px-3 py-2 text-right md:table-cell">{money(s.received_amount)}</td>
                 <td className="px-3 py-2 text-right font-semibold">{money(s.remaining_amount)}</td>
                 <td className="px-3 py-2 text-right">
-                  {s.status === 'active' ? <button className="text-red-600 underline" onClick={() => cancel(s)}>Cancel</button> : 'Cancelled'}
+                  {s.status === 'active' ? (
+                    <div className="flex justify-end gap-3">
+                      <button className="underline" onClick={() => openEdit(s)}>Edit</button>
+                      <button className="text-red-600 underline" onClick={() => cancel(s)}>Cancel</button>
+                    </div>
+                  ) : 'Cancelled'}
                 </td>
               </tr>
             ))}
@@ -229,6 +277,9 @@ export default function Sales() {
 
       {showForm && (
         <SaleForm products={products} customers={customers} onClose={() => setShowForm(false)} onSaved={() => { setShowForm(false); load(); }} />
+      )}
+      {editSale && (
+        <SaleForm sale={editSale} products={products} customers={customers} onClose={() => setEditSale(null)} onSaved={() => { setEditSale(null); load(); }} />
       )}
     </div>
   );

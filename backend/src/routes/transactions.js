@@ -10,7 +10,7 @@ import {
   addPurchaseCost, cancelPurchase, createPurchase, getPurchase, listPurchases, voidPurchaseCost,
 } from '../services/purchases.js';
 import { addLineImage, deleteImage, getImage } from '../services/images.js';
-import { cancelSale, createSale, getSale, listSales } from '../services/sales.js';
+import { cancelSale, createSale, getSale, listSales, updateSale } from '../services/sales.js';
 import {
   createCustomerPayment, createSupplierPayment, listCustomerPayments, listSupplierPayments, voidPayment,
 } from '../services/payments.js';
@@ -36,11 +36,11 @@ const saleLineSchema = z.object({
   quantity: qtySchema,
   rate: rateSchema.optional(),
   rate_unit: unitSchema,
-  suit_group: z.coerce.number().int().min(1).max(99).nullable().optional(),
+  suit_group: z.coerce.number().int().min(1).max(999).nullable().optional(),
 });
 
 const suitGroupSchema = z.object({
-  group: z.coerce.number().int().min(1).max(99),
+  group: z.coerce.number().int().min(1).max(999),
   suits: qtySchema,
   suit_rate: moneySchema.refine((v) => v > 0, 'Suit rate must be greater than 0'),
 });
@@ -77,8 +77,8 @@ const purchaseCostSchema = z.object({
 const saleSchema = z.object({
   sale_date: dateSchema,
   customer_id: idSchema.nullable().optional(),
-  lines: z.array(saleLineSchema).min(1, 'Add at least one fabric line').max(60),
-  suit_groups: z.array(suitGroupSchema).max(20).default([]),
+  lines: z.array(saleLineSchema).min(1, 'Add at least one fabric line').max(600),
+  suit_groups: z.array(suitGroupSchema).max(200).default([]),
   discount: moneySchema.default(0),
   received_amount: moneySchema.default(0),
   notes: optionalText(),
@@ -139,6 +139,9 @@ salesRouter.get('/:id', asyncHandler(async (req, res) => res.json(await getSale(
 salesRouter.post('/', withKey, validate(saleSchema), asyncHandler(async (req, res) => {
   const { sale, duplicate } = await createSale(req.body, req.user.id);
   res.status(duplicate ? 200 : 201).json({ ...sale, duplicate });
+}));
+salesRouter.put('/:id', validate(saleSchema.omit({ idempotency_key: true })), asyncHandler(async (req, res) => {
+  res.json(await updateSale(idSchema.parse(req.params.id), req.body, req.user.id));
 }));
 salesRouter.post('/:id/cancel', asyncHandler(async (req, res) => {
   res.json(await cancelSale(idSchema.parse(req.params.id), req.user.id));

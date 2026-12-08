@@ -120,6 +120,12 @@ export async function voidPayment(kind, id, userId) {
     const [[payment]] = await conn.query(`SELECT * FROM ${table} WHERE id = ? FOR UPDATE`, [id]);
     if (!payment) throw notFound('Payment not found');
     if (payment.status === 'void') throw conflict('Payment is already voided');
+    if (kind === 'customer' && payment.sale_id) {
+      const [[sale]] = await conn.query('SELECT customer_id FROM sales WHERE id = ?', [payment.sale_id]);
+      if (sale && !sale.customer_id) {
+        throw conflict('This is a walk-in sale. Edit the sale and select a customer first, or cancel the sale');
+      }
+    }
     await conn.query(`UPDATE ${table} SET status = 'void' WHERE id = ?`, [id]);
     await audit(conn, userId, 'void', `${kind}_payment`, id, `amount ${r2(payment.amount)}`);
   });
