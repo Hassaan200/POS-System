@@ -7,7 +7,7 @@ import {
 } from '../utils/http.js';
 import { badRequest } from '../utils/errors.js';
 import {
-  addPurchaseCost, cancelPurchase, createPurchase, getPurchase, listPurchases, voidPurchaseCost,
+  addPurchaseCost, cancelPurchase, changePurchaseFabric, createPurchase, getPurchase, listPurchases, voidPurchaseCost,
 } from '../services/purchases.js';
 import { addLineImage, deleteImage, getImage } from '../services/images.js';
 import { cancelSale, createSale, getSale, listSales, updateSale } from '../services/sales.js';
@@ -66,6 +66,10 @@ const purchaseSchema = z.object({
   idempotency_key: idempotencySchema,
 });
 
+const changeFabricSchema = z.object({
+  changes: z.array(z.object({ line_id: idSchema, product_id: idSchema })).min(1).max(200),
+});
+
 const purchaseCostSchema = z.object({
   cost_date: dateSchema,
   kind: z.enum(['shipping', 'customs', 'other']),
@@ -121,6 +125,9 @@ purchasesRouter.get('/:id', asyncHandler(async (req, res) => res.json(await getP
 purchasesRouter.post('/', withKey, validate(purchaseSchema), asyncHandler(async (req, res) => {
   const { purchase, duplicate } = await createPurchase(req.body, req.user.id);
   res.status(duplicate ? 200 : 201).json({ ...purchase, duplicate });
+}));
+purchasesRouter.put('/:id/fabric', validate(changeFabricSchema), asyncHandler(async (req, res) => {
+  res.json(await changePurchaseFabric(idSchema.parse(req.params.id), req.body.changes, req.user.id));
 }));
 purchasesRouter.post('/:id/cancel', asyncHandler(async (req, res) => {
   res.json(await cancelPurchase(idSchema.parse(req.params.id), req.user.id));

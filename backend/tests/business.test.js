@@ -1055,3 +1055,64 @@ describe('editing a sale', () => {
     near(await balance(customer), 3000, 'now owed by the named customer');
   });
 });
+
+describe('changing the fabric of a purchase', () => {
+  async function twoSets(codeA, codeB) {
+    const category = (await api.get('/catalog')).data[0];
+    const make = async (code) => Object.fromEntries((await api.post('/products/set', { set_name: code, code, category_id: category.id })).data.map((p) => [p.part, p]));
+    return [await make(codeA), await make(codeB)];
+  }
+  const stock = async (product) => Number((await api.get(`/products/${product.id}`)).data.stock_qty);
+  const value = async (product) => Number((await api.get(`/products/${product.id}`)).data.stock_value);
+
+  it('moves the stock, cost and landed cost of a whole set to another set and keeps the ledger consistent', async () => {
+    const [wrong, right] = await twoSets('TWOPC', 'VELV');
+    const supplier = (await api.post('/suppliers', { name: 'Fabric Move Supplier', currency: 'PKR' })).data;
+    const purchase = (await api.post('/purchases', {
+      purchase_date: today(), supplier_id: supplier.id,
+      lines: ['front', 'back', 'dupatta'].map((part) => ({ product_id: wrong[part].id, quantity: 20, rate: 50, rate_unit: 'yard' })),
+    })).data;
+    await api.post(`/purchases/${purchase.id}/costs`, { cost_date: today(), kind: 'shipping', amount: 300 });
+
+    const res = await api.put(`/purchases/${purchase.id}/fabric`, {
+      changes: purchase.lines.map((l) => ({ line_id: l.id, product_id: right[l.part].id })),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.data.lines.map((l) => l.set_name), ['VELV', 'VELV', 'VELV']);
+    near(res.data.total_amount, purchase.total_amount, 'bill total unchanged');
+    for (const part of ['front', 'back', 'dupatta']) {
+      assert.equal(await stock(wrong[part]), 0);
+      assert.equal(await stock(right[part]), 20);
+      near(await value(wrong[part]), 0, `${part} old value`);
+    }
+    near(await value(right.front) + await value(right.back) + await value(right.dupatta), 3000 + 300, 'cost incl. shipping moved');
+    const integrity = (await api.get('/settings/integrity')).data;
+    assert.equal(integrity.ok, true, JSON.stringify(integrity.problems));
+
+    const cost = res.data.extra_costs.find((c) => c.status === 'active');
+    assert.ok(cost, 'shipping cost is still on the purchase');
+    assert.equal((await api.post(`/purchases/costs/${cost.id}/void`)).status, 200);
+    near(await value(right.front) + await value(right.back) + await value(right.dupatta), 3000, 'voiding the cost now comes off the new fabric');
+    near(await value(wrong.front) + await value(wrong.back) + await value(wrong.dupatta), 0, 'old fabric untouched by the void');
+  });
+
+  it('refuses when the old fabric is already sold, and for cancelled purchases or other purchases lines', async () => {
+    const [wrong, right] = await twoSets('TWO2', 'VEL2');
+    const supplier = (await api.post('/suppliers', { name: 'Fabric Move Supplier 2', currency: 'PKR' })).data;
+    const purchase = (await api.post('/purchases', {
+      purchase_date: today(), supplier_id: supplier.id,
+      lines: [{ product_id: wrong.front.id, quantity: 10, rate: 50, rate_unit: 'yard' }],
+    })).data;
+    await api.post('/sales', { sale_date: today(), received_amount: 600, lines: [{ product_id: wrong.front.id, quantity: 4, rate: 150, rate_unit: 'yard' }] });
+
+    const blocked = await api.put(`/purchases/${purchase.id}/fabric`, { changes: [{ line_id: purchase.lines[0].id, product_id: right.front.id }] });
+    assert.equal(blocked.status, 409);
+    assert.equal(await stock(wrong.front), 6);
+    assert.equal(await stock(right.front), 0);
+
+    const same = await api.put(`/purchases/${purchase.id}/fabric`, { changes: [{ line_id: purchase.lines[0].id, product_id: wrong.front.id }] });
+    assert.equal(same.status, 400);
+    const foreign = await api.put(`/purchases/${purchase.id}/fabric`, { changes: [{ line_id: 999999, product_id: right.front.id }] });
+    assert.equal(foreign.status, 400);
+  });
+});

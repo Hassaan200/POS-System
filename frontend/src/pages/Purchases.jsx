@@ -260,7 +260,7 @@ function CostForm({ purchase, onSaved }) {
   );
 }
 
-function BillView({ id, onClose, onChanged }) {
+function BillView({ id, products, onClose, onChanged }) {
   const [p, setP] = useState(null);
   const [error, setError] = useState('');
   const load = useCallback(() => api.get(`/purchases/${id}`).then(setP).catch((e) => setError(e.message)), [id]);
@@ -269,6 +269,21 @@ function BillView({ id, onClose, onChanged }) {
   async function removePhoto(imageId) {
     if (!window.confirm('Remove this photo?')) return;
     try { await api.delete(`/purchases/images/${imageId}`); await load(); } catch (e) { setError(e.message); }
+  }
+
+  async function changeFabric(group, target) {
+    if (!target) return;
+    const next = group.set
+      ? Object.fromEntries(group.lines.map((l) => [l.id, products.find((x) => x.set_name === target && x.part === l.part)]))
+      : { [group.lines[0].id]: products.find((x) => String(x.id) === target) };
+    if (Object.values(next).some((x) => !x)) { setError('That set does not have all the parts of this bill'); return; }
+    const label = group.set ? target : Object.values(next)[0].name;
+    if (!window.confirm(`Move ${group.name} to ${label}? Its stock and cost will move to ${label} as well.`)) return;
+    try {
+      setError('');
+      setP(await api.put(`/purchases/${id}/fabric`, { changes: group.lines.map((l) => ({ line_id: l.id, product_id: next[l.id].id })) }));
+      onChanged();
+    } catch (e) { setError(e.message); }
   }
 
   async function voidCost(c) {
@@ -304,6 +319,14 @@ function BillView({ id, onClose, onChanged }) {
             return (
               <div key={g.key} className="overflow-x-auto border border-slate-300 p-2">
                 <div className="mb-1 font-medium">{g.name}{g.design && <span className="ml-2 bg-slate-100 px-2 py-0.5 text-xs font-normal">{g.design}</span>}</div>
+                {p.status === 'active' && (
+                  <select className={`${inputClass} mb-2 sm:w-72`} value="" onChange={(e) => changeFabric(g, e.target.value)}>
+                    <option value="">Change fabric...</option>
+                    {g.set
+                      ? [...new Set(products.filter((x) => x.set_name && x.set_name !== g.name).map((x) => x.set_name))].map((n) => <option key={n} value={n}>{n}</option>)
+                      : products.filter((x) => !x.set_name && x.id !== g.lines[0].product_id).map((x) => <option key={x.id} value={x.id}>{x.code} - {x.name}</option>)}
+                  </select>
+                )}
                 <div className="mb-2 flex flex-wrap items-center gap-2">
                   <PhotoStrip ids={g.lines.flatMap((l) => l.images)} size={64} onRemove={removePhoto} />
                   {g.lines[0].images.length < MAX_PHOTOS && <AddPhotoButton lineId={g.lines[0].id} onDone={load} onError={setError} />}
@@ -431,7 +454,7 @@ export default function Purchases() {
         </table>
       </div>
       {showForm && <PurchaseForm products={products} suppliers={suppliers} onClose={() => setShowForm(false)} onSaved={() => { setShowForm(false); load(); }} />}
-      {viewId && <BillView id={viewId} onClose={() => setViewId(null)} onChanged={load} />}
+      {viewId && <BillView id={viewId} products={products} onClose={() => setViewId(null)} onChanged={load} />}
     </div>
   );
 }

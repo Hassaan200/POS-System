@@ -187,6 +187,69 @@ export async function cancelPurchase(id, userId) {
   return getPurchase(pool, id);
 }
 
+export async function changePurchaseFabric(purchaseId, changes, userId) {
+  await withTransaction(async (conn) => {
+    const [[purchase]] = await conn.query('SELECT * FROM purchases WHERE id = ? FOR UPDATE', [purchaseId]);
+    if (!purchase) throw notFound('Purchase not found');
+    if (purchase.status !== 'active') throw conflict('A cancelled purchase cannot be changed');
+
+    const [lines] = await conn.query('SELECT * FROM purchase_lines WHERE purchase_id = ?', [purchaseId]);
+    const byId = new Map(lines.map((l) => [l.id, l]));
+    const seen = new Set();
+    const moves = [];
+    for (const change of changes) {
+      const line = byId.get(change.line_id);
+      if (!line) throw badRequest('That line does not belong to this purchase');
+      if (seen.has(line.id)) throw badRequest('A line was listed twice');
+      seen.add(line.id);
+      if (line.product_id !== change.product_id) moves.push({ line, to: change.product_id });
+    }
+    if (!moves.length) throw badRequest('Choose a different fabric to move to');
+
+    const products = await lockProducts(conn, moves.flatMap((m) => [m.line.product_id, m.to]));
+    const { allow_oversell: allowOversell } = await getSettings(conn);
+    for (const { to } of moves) {
+      if (!products.get(to).is_active) throw badRequest(`${products.get(to).name} is inactive`);
+    }
+
+    const leaving = new Map();
+    for (const { line } of moves) leaving.set(line.product_id, r2((leaving.get(line.product_id) ?? 0) + Number(line.quantity)));
+    for (const [pid, qty] of leaving) {
+      const product = products.get(pid);
+      if (!allowOversell && qty > product.stock_qty) {
+        throw conflict(`Part of ${product.name} from this purchase is already sold, so it cannot be moved. Available ${product.stock_qty} yards, needed ${qty}`);
+      }
+    }
+
+    for (const { line, to } of moves) {
+      await conn.query(
+        `UPDATE products SET stock_qty = stock_qty - ?, stock_value = stock_value - ?, purchased_qty = purchased_qty - ? WHERE id = ?`,
+        [line.quantity, line.cost_pkr, line.quantity, line.product_id]
+      );
+      await conn.query(
+        `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date)
+         VALUES (?, 'purchase_cancel', ?, ?, 'purchase', ?, CURDATE())`,
+        [line.product_id, -line.quantity, -line.cost_pkr, purchaseId]
+      );
+      await conn.query(
+        `UPDATE products SET stock_qty = stock_qty + ?, stock_value = stock_value + ?, purchased_qty = purchased_qty + ?, purchase_cost = ? WHERE id = ?`,
+        [line.quantity, line.cost_pkr, line.quantity, r2(line.cost_pkr / line.quantity), to]
+      );
+      await conn.query(
+        `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date)
+         VALUES (?, 'purchase', ?, ?, 'purchase', ?, ?)`,
+        [to, line.quantity, line.cost_pkr, purchaseId, purchase.purchase_date]
+      );
+      await conn.query('UPDATE purchase_lines SET product_id = ? WHERE id = ?', [to, line.id]);
+    }
+    for (const pid of leaving.keys()) {
+      await conn.query('UPDATE products SET stock_value = 0 WHERE id = ? AND stock_qty = 0', [pid]);
+    }
+    await audit(conn, userId, 'update', 'purchase', purchaseId, `${purchase.ref} fabric changed on ${moves.length} line(s)`);
+  });
+  return getPurchase(pool, purchaseId);
+}
+
 function allocate(amount, weights) {
   const total = weights.reduce((sum, w) => sum + w, 0);
   let left = amount;
