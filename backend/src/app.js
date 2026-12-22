@@ -23,7 +23,7 @@ export function createApp() {
     origin: env.corsOrigin.length ? env.corsOrigin : false,
     exposedHeaders: ['Content-Disposition'],
   }));
-  app.use(express.json({ limit: '100kb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (req, res) => res.json({ ok: true }));
   app.use('/api/auth', authRouter);

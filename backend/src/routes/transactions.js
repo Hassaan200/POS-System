@@ -81,7 +81,7 @@ const purchaseCostSchema = z.object({
 const saleSchema = z.object({
   sale_date: dateSchema,
   customer_id: idSchema.nullable().optional(),
-  lines: z.array(saleLineSchema).min(1, 'Add at least one fabric line').max(600),
+  lines: z.array(saleLineSchema).min(1, 'Add at least one fabric line').max(5000),
   suit_groups: z.array(suitGroupSchema).max(200).default([]),
   discount: moneySchema.default(0),
   received_amount: moneySchema.default(0),
