@@ -63,7 +63,7 @@ export default function SuitPanel({ products, suits, onChange, returned = {} }) 
     setError('');
     const count = Math.floor(Number(form.count));
     if (!form.set_name) { setError('Select a set'); return; }
-    if (!(count > 0) || count > 200) { setError('Enter how many suits (1 to 200)'); return; }
+    if (!(count > 0) || count > 1500) { setError('Enter how many suits (1 to 1500)'); return; }
     if (!(Number(form.rate) > 0)) { setError('Enter the rate of one suit'); return; }
     if (!PARTS.some((part) => Number(form.yards[part]) > 0)) { setError('Enter the yards of at least one part'); return; }
     const rows = Array.from({ length: count }, () => ({
