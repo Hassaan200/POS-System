@@ -1116,3 +1116,31 @@ describe('changing the fabric of a purchase', () => {
     assert.equal(foreign.status, 400);
   });
 });
+
+
+describe('very large sales', () => {
+  it('accepts more than 600 lines, edits and cancels them, and keeps stock consistent', async () => {
+    const category = (await api.get('/catalog')).data[0];
+    const set = (await api.post('/products/set', { set_name: 'BIGSET', code: 'BIGSET', category_id: category.id })).data;
+    const front = set.find((p) => p.part === 'front');
+    const supplier = (await api.post('/suppliers', { name: 'Big Sale Supplier', currency: 'PKR' })).data;
+    await api.post('/purchases', {
+      purchase_date: today(), supplier_id: supplier.id,
+      lines: [{ product_id: front.id, quantity: 5000, rate: 10, rate_unit: 'yard' }],
+    });
+    const lines = Array.from({ length: 1200 }, () => ({ product_id: front.id, quantity: 2, rate: 20, rate_unit: 'yard' }));
+    const sale = await api.post('/sales', { sale_date: today(), lines, received_amount: 48000, idempotency_key: randomUUID() });
+    assert.equal(sale.status, 201, JSON.stringify(sale.data));
+    assert.equal(Number((await api.get(`/products/${front.id}`)).data.stock_qty), 2600);
+
+    const edited = await api.put(`/sales/${sale.data.id}`, { sale_date: today(), lines: lines.slice(0, 1000), received_amount: 40000 });
+    assert.equal(edited.status, 200, JSON.stringify(edited.data));
+    assert.equal(Number((await api.get(`/products/${front.id}`)).data.stock_qty), 3000);
+
+    const cancelled = await api.post(`/sales/${sale.data.id}/cancel`, {});
+    assert.equal(cancelled.status, 200, JSON.stringify(cancelled.data));
+    assert.equal(Number((await api.get(`/products/${front.id}`)).data.stock_qty), 5000);
+    const check = await api.get('/settings/integrity');
+    assert.equal(check.data.ok, true, JSON.stringify(check.data.problems));
+  });
+});

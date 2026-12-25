@@ -148,20 +148,26 @@ async function prepareSale(conn, input) {
   return { lines, subtotal, total, state };
 }
 
-async function writeSaleLines(conn, saleId, saleDate, { lines, state }) {
-  for (const line of lines) {
-    await conn.query(
-      `INSERT INTO sale_lines (sale_id, product_id, quantity, rate, rate_unit, suit_group, suits, suit_rate, line_total, discount_share, cogs)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [saleId, line.product_id, line.quantity, line.rate, line.rate_unit, line.suit_group ?? null, line.suits ?? null,
-        line.suit_rate ?? null, line.line_total, line.discount_share, line.cogs]
-    );
-    await conn.query(
-      `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date)
-       VALUES (?, 'sale', ?, ?, 'sale', ?, ?)`,
-      [line.product_id, -line.quantity, -line.cogs, saleId, saleDate]
-    );
+const CHUNK = 200;
+
+async function insertChunked(conn, sql, rows) {
+  for (let i = 0; i < rows.length; i += CHUNK) {
+    await conn.query(sql, [rows.slice(i, i + CHUNK)]);
   }
+}
+
+async function writeSaleLines(conn, saleId, saleDate, { lines, state }) {
+  await insertChunked(
+    conn,
+    `INSERT INTO sale_lines (sale_id, product_id, quantity, rate, rate_unit, suit_group, suits, suit_rate, line_total, discount_share, cogs) VALUES ?`,
+    lines.map((l) => [saleId, l.product_id, l.quantity, l.rate, l.rate_unit, l.suit_group ?? null, l.suits ?? null,
+      l.suit_rate ?? null, l.line_total, l.discount_share, l.cogs])
+  );
+  await insertChunked(
+    conn,
+    `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date) VALUES ?`,
+    lines.map((l) => [l.product_id, 'sale', -l.quantity, -l.cogs, 'sale', saleId, saleDate])
+  );
   for (const [pid, s] of state.entries()) {
     const sold = lines.filter((l) => l.product_id === pid).reduce((sum, l) => sum + l.quantity, 0);
     await conn.query(
@@ -172,18 +178,26 @@ async function writeSaleLines(conn, saleId, saleDate, { lines, state }) {
 }
 
 async function returnSaleStock(conn, saleId, oldLines) {
+  const perProduct = new Map();
   for (const line of oldLines) {
+    const t = perProduct.get(line.product_id) || { qty: 0, cogs: 0 };
+    t.qty += Number(line.quantity);
+    t.cogs += Number(line.cogs);
+    perProduct.set(line.product_id, t);
+  }
+  for (const [pid, t] of perProduct) {
     await conn.query(
       `UPDATE products SET stock_qty = stock_qty + ?, stock_value = stock_value + ?,
          sold_qty = sold_qty - ? WHERE id = ?`,
-      [line.quantity, line.cogs, line.quantity, line.product_id]
-    );
-    await conn.query(
-      `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date)
-       VALUES (?, 'sale_cancel', ?, ?, 'sale', ?, CURDATE())`,
-      [line.product_id, line.quantity, line.cogs, saleId]
+      [t.qty, t.cogs, t.qty, pid]
     );
   }
+  const [[{ today }]] = await conn.query('SELECT CURDATE() AS today');
+  await insertChunked(
+    conn,
+    `INSERT INTO stock_movements (product_id, movement_type, quantity, value_change, ref_type, ref_id, movement_date) VALUES ?`,
+    oldLines.map((l) => [l.product_id, 'sale_cancel', l.quantity, l.cogs, 'sale', saleId, today])
+  );
 }
 
 export async function createSale(input, userId) {
